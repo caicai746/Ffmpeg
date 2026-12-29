@@ -1,0 +1,11 @@
+build/
+.vscode/
+.vs/
+__pycache__/
+*.pcm
+*.wav
+*.rgb
+*.yuv
+output.*
+timestamps.txt
+lesson03_rgb/image.png

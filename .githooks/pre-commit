@@ -1,0 +1,2 @@
+#!/bin/sh
+python progress.py && git add README.md
