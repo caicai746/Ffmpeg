@@ -34,9 +34,9 @@ extern "C"
 //视频转码配置:用于后面初始化视频编码器和视频转换器
 struct VideoConfig
 {
-    int width = 320;                //目标视频宽度
-    int height = 240;               //目标视频高度
-    int fps = 25;                  //目标视频帧率
+    int width = 640;                //目标视频宽度
+    int height = 360;               //目标视频高度
+    int fps = 30;                  //目标视频帧率
     int64_t bitRate = 200000;        //目标视频码率
     int gopSize = 50;                //GOP大小
     int maxBFrames = 2;             //最大B帧数量
@@ -58,8 +58,8 @@ struct AudioConfig
 //完整的转码任务配置
 struct TranscodeConfig
 {
-    std::string inputPath = "../lesson05_ffmpeg/test.mp4"; // 输入文件路径
-    std::string outputPath = "output.mp4"; // 输出文件路径
+    std::string inputPath = "test.mp4"; // 输入文件路径
+    std::string outputPath = "test_output.mp4"; // 输出文件路径
 
     VideoConfig video; // 视频转码配置
     AudioConfig audio; // 音频转码配置
@@ -790,7 +790,7 @@ bool initBuffers(TranscodeContext& ctx) {
 }
 
 //取出编码器当前可用数据包，并写入对应的输出流
-bool writeEncoderPackets(
+bool writeEncodedPackets(
     TranscodeContext& ctx,
     AVCodecContext* encoderCtx,
     AVStream* outputStream
@@ -815,6 +815,12 @@ bool writeEncoderPackets(
         {
             std::cerr << "接收编码数据包失败，错误码：" << ret << '\n';
             return false;
+        }
+        // 为缺少持续时间的视频数据包补充持续时间
+        if (encoderCtx->codec_type == AVMEDIA_TYPE_VIDEO
+            && ctx.encodedPacket->duration <= 0)
+        {
+            ctx.encodedPacket->duration = 1;
         }
         //在这里补充时间戳转换.将数据包时间戳从编码器时间基转换成输出流时间基
         av_packet_rescale_ts(
@@ -881,6 +887,12 @@ bool processVideoFrame(TranscodeContext& ctx) {
         inputStream->time_base,
         ctx.videoEncoderCtx->time_base
     );
+    // 设置视频帧持续时间
+    ctx.videoFrame->duration = av_rescale_q(
+        ctx.decodedFrame->duration,
+        inputStream->time_base,
+        ctx.videoEncoderCtx->time_base
+    );
     //将转换后的视频帧发送给视频编码器
     ret = avcodec_send_frame(
         ctx.videoEncoderCtx,
@@ -893,7 +905,7 @@ bool processVideoFrame(TranscodeContext& ctx) {
         return false;
     }
     //接收编码数据包并写入输出视频流
-    if (!writeEncoderPackets(ctx, ctx.videoEncoderCtx, ctx.outVideoStream)) {
+    if (!writeEncodedPackets(ctx, ctx.videoEncoderCtx, ctx.outVideoStream)) {
         return false;
     }
     return true;
@@ -1008,8 +1020,8 @@ bool processAudioFrame(TranscodeContext& ctx) {
     );
 
     //释放临时重采样输出缓冲区
-    av_free(&outData[0]);
-    av_free(&outData);
+    av_freep(&outData[0]);
+    av_freep(&outData);
 
     // 检查 FIFO 写入结果
     if (writtenSamples != convertedSamples)
@@ -1035,10 +1047,460 @@ bool encodeAudioFromFifo(TranscodeContext& ctx) {
             std::cerr << "音频帧缓冲区不可写" << std::endl;
             return false;
         }
+        //从FIFO中读取一个完整的音频帧
+        int readSamples = av_audio_fifo_read(
+            ctx.audioFifo,
+            reinterpret_cast<void**>(ctx.audioFrame->extended_data),
+            frameSize
+        );
+        if (readSamples != frameSize)
+        {
+            std::cerr << "从音频 FIFO 读取数据失败" << std::endl;
+            return false;
+        }
+        //设置当前音频帧的采样数量
+        ctx.audioFrame->nb_samples = readSamples;
+
+        //设置当前音频帧的显示时间戳
+        ctx.audioFrame->pts = ctx.audioPts;
+
+        //将完整的音频帧发送给音频编码器
+        ret = avcodec_send_frame(
+            ctx.audioEncoderCtx,
+            ctx.audioFrame
+        );
+
+        if (ret < 0)
+        {
+            std::cerr << "音频帧发送失败，错误码："
+                << ret << std::endl;
+            return false;
+        }
+        //成功发送后更新下一帧的pts
+        ctx.audioPts += ctx.audioFrame->nb_samples;
+
+        //接收音频编码数据包并写入音频流
+        // 接收音频编码数据包并写入输出音频流
+        if (!writeEncodedPackets(
+            ctx,
+            ctx.audioEncoderCtx,
+            ctx.outAudioStream))
+        {
+            return false;
+        }
+
     }
 
     return true;
 }
+
+//处理输入音频数据包
+bool processAudioPacket(TranscodeContext& ctx) {
+    //将输入音频数据包发送给音频解码器
+    int ret = avcodec_send_packet(
+        ctx.audioDecoderCtx,
+        ctx.inputPacket
+    );
+    if (ret < 0)
+    {
+        std::cerr << "音频数据包发送失败，错误码："
+            << ret << std::endl;
+        return false;
+    }
+    //循环接收解码后的音频帧
+    while (true) {
+        ret = avcodec_receive_frame(
+            ctx.audioDecoderCtx,
+            ctx.decodedFrame
+        );
+
+        //当前没有更多音频帧，需要继续输入数据包
+        if (ret == AVERROR(EAGAIN)) {
+            return true;
+        }
+        //音频解码器冲刷完成
+        if (ret == AVERROR_EOF) {
+            return true;
+        }
+        // 处理音频解码错误
+        if (ret < 0)
+        {
+            std::cerr << "音频帧解码失败，错误码："
+                << ret << std::endl;
+            return false;
+        }
+        //对解码后的音频帧进行重采样并写入fifo
+        bool success = processAudioFrame(ctx);
+        //释放当前解码帧持有的数据引用
+        av_frame_unref(ctx.decodedFrame);
+        if (!success)
+        {
+            std::cerr << "原始音频帧处理失败" << std::endl;
+            return false;
+        }
+        //从FIFO中读取完整的音频帧并进行编码
+        if (!encodeAudioFromFifo(ctx)) {
+            std::cerr << "音频编码处理失败" << std::endl;
+            return false;
+        }
+
+    }
+}
+
+//执行音视频转码主循环
+bool transcode(TranscodeContext& ctx) {
+    //统计已处理的音视频数据包数量
+    int64_t videoPacketCount = 0;
+    int64_t audioPacketCount = 0;
+
+    //保存Ffmpeg函数返回值
+    int ret = 0;
+    std::cout << "开始执行音视频转码" << std::endl;
+
+    //循环读取输入媒体数据包
+    while ((ret = av_read_frame(
+        ctx.inputFmtCtx,
+        ctx.inputPacket
+    )) >= 0)
+    {
+        //判断是否为视频数据包
+        if (ctx.inputPacket->stream_index == ctx.videoStreamIndex) {
+            //执行视频转码流程
+            if (!processVideoPacket(ctx)) {
+                std::cerr << "视频数据包处理失败" << std::endl;
+                av_packet_unref(ctx.inputPacket);
+                return false;
+            }
+            ++videoPacketCount;
+        }
+        //判断是否为音频数据包
+        else if (ctx.inputPacket->stream_index == ctx.audioStreamIndex) {
+            //执行音频转码流程
+            if (!processAudioPacket(ctx)) {
+                std::cerr << "音频数据包处理失败" << std::endl;
+                av_packet_unref(ctx.inputPacket);
+                return false;
+            }
+            ++audioPacketCount;
+        }
+        av_packet_unref(ctx.inputPacket);
+    }
+    // 检查是否正常读取到文件末尾
+    if (ret != AVERROR_EOF)
+    {
+        std::cerr << "读取输入媒体数据包失败，错误码："
+            << ret << std::endl;
+        return false;
+    }
+
+    std::cout << "输入媒体文件读取完成" << std::endl;
+
+    std::cout << "已处理视频数据包数量："
+        << videoPacketCount << std::endl;
+
+    std::cout << "已处理音频数据包数量："
+        << audioPacketCount << std::endl;
+
+    return true;
+}
+
+//冲刷完整的视频转码流水线
+bool flushVideoPipeline(TranscodeContext& ctx) {
+    std::cout << "开始冲刷视频解码器" << std::endl;
+    //向视频解码器发送空数据包
+    int ret = avcodec_send_packet(
+        ctx.videoDecoderCtx,
+        nullptr
+    );
+    if (ret < 0)
+    {
+        std::cerr << "发送视频解码器冲刷信号失败，错误码："
+            << ret << std::endl;
+        return false;
+    }
+    //循环接收视频解码器内部剩余的视频帧
+    while (true) {
+        ret = avcodec_receive_frame(
+            ctx.videoDecoderCtx,
+            ctx.decodedFrame
+        );
+        //视频解码器冲刷完成
+        if (ret == AVERROR_EOF) {
+            break;
+        }
+        // 处理解码器冲刷错误
+        if (ret < 0)
+        {
+            std::cerr << "视频解码器冲刷失败，错误码："
+                << ret << std::endl;
+            return false;
+        }
+        //对剩余视频执行转换、编码和封装
+        bool success = processVideoFrame(ctx);
+
+        //释放当前解码帧的数据引用
+        av_frame_unref(ctx.decodedFrame);
+
+        if (!success)
+        {
+            std::cerr << "剩余视频帧处理失败" << std::endl;
+            return false;
+        }
+
+        std::cout << "剩余视频帧处理成功" << std::endl;
+    }
+    std::cout << "视频解码器冲刷完成" << std::endl;
+    std::cout << "开始冲刷视频编码器" << std::endl;
+    //向视频编码器发送空视频帧
+    ret = avcodec_send_frame(
+        ctx.videoEncoderCtx,
+        nullptr
+    );
+    if (ret < 0)
+    {
+        std::cerr << "发送视频编码器冲刷信号失败，错误码："
+            << ret << std::endl;
+        return false;
+    }
+    //接收视频编码器内部剩余的数据包并写入MP4
+    if (!writeEncodedPackets(
+        ctx,
+        ctx.videoEncoderCtx,
+        ctx.outVideoStream)) {
+        std::cerr << "视频编码器冲刷失败" << std::endl;
+        return false;
+    }
+    std::cout << "视频编码器冲刷完成" << std::endl;
+    std::cout << "视频流水线冲刷完成" << std::endl;
+
+    return true;
+}
+
+//冲刷音频解码器
+bool flushAudioPipeline(TranscodeContext& ctx) {
+    std::cout << "开始冲刷音频编码器" << std::endl;
+    //向音频解码器发送空数据包
+    int ret = avcodec_send_packet(
+        ctx.audioDecoderCtx,
+        nullptr
+    );
+    if (ret < 0)
+    {
+        std::cerr << "发送音频解码器冲刷信号失败" << std::endl;
+        return false;
+    }
+    //循环接收剩余音频帧
+    while (true) {
+        ret = avcodec_receive_frame(
+            ctx.audioDecoderCtx,
+            ctx.decodedFrame
+        );
+        // 音频解码器冲刷完成
+        if (ret == AVERROR_EOF)
+        {
+            break;
+        }
+
+        if (ret < 0)
+        {
+            std::cerr << "音频解码器冲刷失败" << std::endl;
+            return false;
+        }
+        //对剩余音视频进程重采样并写入FIFO
+        bool success = processAudioFrame(ctx);
+
+        av_frame_unref(ctx.decodedFrame);
+        if (!success)
+        {
+            return false;
+        }
+
+        //编码FIFO中的完整音频帧
+        if (!encodeAudioFromFifo(ctx)) {
+            return false;
+        }
+        std::cout << "音频解码器冲刷完成" << std::endl;
+    }
+
+    //开始冲刷音频采样器
+    std::cout << "开始冲刷音频采样器" << std::endl;
+    //获取输入和输出采样率
+    int inSampleRate = ctx.audioDecoderCtx->sample_rate;
+    int outSampleRate = ctx.audioEncoderCtx->sample_rate;
+
+    while (true) {
+        //计算剩余采样数据所需的输出缓冲区容量
+        int outSamples = static_cast<int>(
+            av_rescale_rnd(
+                swr_get_delay(ctx.swrCtx, inSampleRate),
+                outSampleRate,
+                inSampleRate,
+                AV_ROUND_UP
+            )
+            );
+        if (outSamples <= 0) {
+            break;
+        }
+        //分配重采样输出缓冲区
+        uint8_t** outData = nullptr;
+        int outLineSize = 0;
+
+        ret = av_samples_alloc_array_and_samples(
+            &outData,
+            &outLineSize,
+            ctx.audioEncoderCtx->ch_layout.nb_channels,
+            outSamples,
+            ctx.audioEncoderCtx->sample_fmt,
+            0
+        );
+        if (ret < 0)
+        {
+            std::cerr << "重采样冲刷缓冲区分配失败" << std::endl;
+            return false;
+        }
+        //传入空采样数据，取出重采样器内部剩余数据
+        int convertedSamples = swr_convert(
+            ctx.swrCtx,
+            outData,
+            outSamples,
+            nullptr,
+            0
+        );
+        if (convertedSamples < 0)
+        {
+            av_freep(&outData[0]);
+            av_freep(&outData);
+
+            std::cerr << "音频重采样器冲刷失败" << std::endl;
+            return false;
+        }
+        // 没有更多可输出的采样数据
+        if (convertedSamples == 0)
+        {
+            av_freep(&outData[0]);
+            av_freep(&outData);
+            break;
+        }
+        //将冲刷得到的数据写入FIFO
+        int writtenSamples = av_audio_fifo_write(
+            ctx.audioFifo,
+            reinterpret_cast<void**>(outData),
+            convertedSamples
+        );
+        av_freep(&outData[0]);
+        av_freep(&outData);
+        if (writtenSamples != convertedSamples)
+        {
+            std::cerr << "重采样剩余数据写入 FIFO 失败" << std::endl;
+            return false;
+        }
+
+        std::cout << "重采样器冲刷采样帧数量："
+            << convertedSamples << std::endl;
+    }
+    std::cout << "音频重采样器冲刷完成" << std::endl;
+    //编码FIFO中剩余的完整音频帧
+    if (!encodeAudioFromFifo(ctx)) {
+        return false;
+    }
+    //获取不足一个完整编码帧的剩余采样数量
+    int remainingSamples = av_audio_fifo_size(ctx.audioFifo);
+    std::cout << "FIFO 剩余采样帧数量："
+        << remainingSamples << std::endl;
+
+    //处理不足一个完整编码帧的剩余采样数据
+    if (remainingSamples > 0) {
+        //确保音频帧缓冲区可写
+        int ret = av_frame_make_writable(ctx.audioFrame);
+        if (ret < 0) {
+            std::cerr << "剩余音频帧缓冲区不可写" << std::endl;
+            return false;
+        }
+        //从FIFO中读取全部剩余采样数据
+        int readSamples = av_audio_fifo_read(
+            ctx.audioFifo,
+            reinterpret_cast<void**>(ctx.audioFrame->extended_data),
+            remainingSamples
+        );
+        if (readSamples != remainingSamples)
+        {
+            std::cerr << "FIFO 剩余采样数据读取失败" << std::endl;
+            return false;
+        }
+        //这是最后一个音频帧的实际采样帧数量
+        ctx.audioFrame->nb_samples = readSamples;
+
+        //设置音频帧时间戳
+        ctx.audioFrame->pts = ctx.audioPts;
+
+        //将最后一个音频帧发送给编码器
+        ret = avcodec_send_frame(
+            ctx.audioEncoderCtx,
+            ctx.audioFrame
+        );
+        if (ret < 0)
+        {
+            std::cerr << "剩余音频帧发送失败" << std::endl;
+            return false;
+        }
+        //更新时间戳
+        ctx.audioPts += readSamples;
+        // 接收编码数据包并写入 MP4
+        if (!writeEncodedPackets(
+            ctx,
+            ctx.audioEncoderCtx,
+            ctx.outAudioStream))
+        {
+            return false;
+        }
+    }
+    std::cout << "音频 FIFO 处理完成" << std::endl;
+
+    //冲刷音频编码器
+    std::cout << "开始冲刷音频编码器" << std::endl;
+
+    //向音频编码器发送空帧
+    ret = avcodec_send_frame(
+        ctx.audioEncoderCtx,
+        nullptr
+    );
+    if (ret < 0)
+    {
+        std::cerr << "发送音频编码器冲刷信号失败" << std::endl;
+        return false;
+    }
+    //接收剩余编码数据包并写入MP4
+    if (!writeEncodedPackets(
+        ctx,
+        ctx.audioEncoderCtx,
+        ctx.outAudioStream
+    )) {
+        std::cerr << "音频编码器冲刷失败" << std::endl;
+        return false;
+    }
+
+    std::cout << "音频编码器冲刷完成" << std::endl;
+    std::cout << "音频流水线冲刷完成" << std::endl;
+
+    return true;
+}
+
+//完成输出媒体文件封装
+bool finishOutput(TranscodeContext& ctx) {
+    //写入输出封装文件尾
+    int ret = av_write_trailer(ctx.outputFmtCtx);
+    if (ret < 0)
+    {
+        std::cerr << "输出封装文件尾写入失败，错误码："
+            << ret << std::endl;
+        return false;
+    }
+
+    std::cout << "输出封装文件尾写入成功" << std::endl;
+
+    return true;
+}
+
 void cleanup(TranscodeContext& ctx) {
     // 释放音视频数据帧
     av_frame_free(&ctx.audioFrame);
@@ -1090,6 +1552,9 @@ void cleanup(TranscodeContext& ctx) {
 
     std::cout << "转码任务资源释放完成" << std::endl;
 }
+
+
+
 int main()
 {
     //创建转码任务配置
@@ -1199,6 +1664,35 @@ int main()
         cleanup(ctx);
         return -1;
     }
+
+    //执行音视频转码主循环
+    if (!transcode(ctx)) {
+        std::cerr << "音视频转码执行失败" << std::endl;
+        cleanup(ctx);
+        return -1;
+    }
+
+    // 冲刷视频转码流水线
+    if (!flushVideoPipeline(ctx))
+    {
+        cleanup(ctx);
+        return -1;
+    }
+    // 冲刷音频转码流水线
+    if (!flushAudioPipeline(ctx))
+    {
+        cleanup(ctx);
+        return -1;
+    }
+    // 完成输出文件封装
+    if (!finishOutput(ctx))
+    {
+        cleanup(ctx);
+        return -1;
+    }
+
+    std::cout << "主转码循环执行完成" << std::endl;
+    std::cout << "输出文件：" << config.outputPath << std::endl;
     // 统一释放所有资源
     cleanup(ctx);
 

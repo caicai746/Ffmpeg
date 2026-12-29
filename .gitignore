@@ -9,3 +9,5 @@ __pycache__/
 output.*
 timestamps.txt
 lesson03_rgb/image.png
+/lesson14_transcode/test.mp4
+/lesson14_transcode/test_output.mp4
