@@ -11,8 +11,7 @@ extern "C"
 // 音视频解码与编码
 #include <libavcodec/avcodec.h>
 
-// 视频像素格式转换与图像缩放
-#include <libswscale/swscale.h>
+
 
 // 音频重采样
 #include <libswresample/swresample.h>
@@ -426,8 +425,7 @@ struct TranscodeContext
     AVCodecContext* videoEncoderCtx = nullptr;
     AVCodecContext* audioEncoderCtx = nullptr;
 
-    //视频转换上下文
-    SwsContext* swsCtx = nullptr;
+
 
     //视频滤镜图
     AVFilterGraph* filterGraph = nullptr;
@@ -467,6 +465,12 @@ struct TranscodeContext
 
     //音频编码输入帧
     AVFrame* audioFrame = nullptr;
+
+    //每次向音频编码器发送的采样帧数量
+    int audioFrameSize = 0;
+
+    //标记音频起始时间戳是否已经初始化
+    bool audioPtsInitialized = false;
 };
 //打开输入媒体文件并查找音视频流
 bool openInput(const TranscodeConfig& config, TranscodeContext& ctx) {
@@ -873,7 +877,49 @@ bool initAudioEncoder(const TranscodeConfig& config, TranscodeContext& ctx) {
     ctx.audioEncoderCtx->sample_rate = config.audio.sampleRate;
 
     // 设置目标音频采样格式
-    ctx.audioEncoderCtx->sample_fmt = config.audio.sampleFormat;
+    const void* supportedConfigs = nullptr;
+    int numFormats = 0;
+
+    int ret = avcodec_get_supported_config(
+        ctx.audioEncoderCtx,
+        encoder,
+        AV_CODEC_CONFIG_SAMPLE_FORMAT,
+        0,
+        &supportedConfigs,
+        &numFormats
+    );
+    if (ret < 0)
+    {
+        std::cerr << "查询音频编码器采样格式失败" << std::endl;
+        return false;
+    }
+    //优先使用配置中的采样格式
+    AVSampleFormat targetFormat = config.audio.sampleFormat;
+    //如果编码器提供了支持的采样格式
+    if (supportedConfigs != nullptr) {
+        if (numFormats <= 0) {
+            std::cerr << "音频编码器没有可用的采样格式" << std::endl;
+            return false;
+        }
+        //将查询结果转换为采样格式数组
+        const AVSampleFormat* format =
+            static_cast<const AVSampleFormat*>(supportedConfigs);
+
+        //默认使用编码器支持的第一种采样格式
+        targetFormat = format[0];
+        //优先选择配置中的采样格式
+        for (int i = 0;i < numFormats;++i) {
+            if (format[i] == config.audio.sampleFormat) {
+                targetFormat = format[i];
+                break;
+            }
+        }
+    }
+    //设置最终选定的采样格式
+    ctx.audioEncoderCtx->sample_fmt = targetFormat;
+    std::cout << "选定的音频采样格式："
+        << av_get_sample_fmt_name(targetFormat)
+        << std::endl;
 
     // 设置目标音频码率
     ctx.audioEncoderCtx->bit_rate = config.audio.bitRate;
@@ -894,7 +940,7 @@ bool initAudioEncoder(const TranscodeConfig& config, TranscodeContext& ctx) {
         ctx.audioEncoderCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     }
 
-    int ret = avcodec_open2(ctx.audioEncoderCtx, encoder, nullptr);
+    ret = avcodec_open2(ctx.audioEncoderCtx, encoder, nullptr);
     if (ret < 0)
     {
         std::cerr << "音频编码器打开失败" << std::endl;
@@ -903,6 +949,18 @@ bool initAudioEncoder(const TranscodeConfig& config, TranscodeContext& ctx) {
     }
 
     std::cout << "音频编码器初始化成功" << std::endl;
+    //获取音频编码器要求的帧大小
+    ctx.audioFrameSize = ctx.audioEncoderCtx->frame_size;
+    //为可变大小的编码器设置本程序的处理批次
+    if (ctx.audioFrameSize <= 0) {
+        if (!(encoder->capabilities & AV_CODEC_CAP_VARIABLE_FRAME_SIZE)) {
+            std::cerr << "音频编码器帧大小无效" << std::endl;
+            return false;
+        }
+        ctx.audioFrameSize = 1024;
+    }
+    std::cout << "实际音频编码处理批次："
+        << ctx.audioFrameSize << std::endl;
     // 输出目标音频参数
     std::cout << "输出音频采样率："
         << ctx.audioEncoderCtx->sample_rate << " Hz" << std::endl;
@@ -1139,46 +1197,6 @@ bool initFilterGraph(TranscodeContext& ctx, const std::string filterDesc) {
         << timeBaseOut.den << std::endl;
     return true;
 }
-//初始化视频转换上下文
-bool initVideoScaler(TranscodeContext& ctx) {
-    //创建视频转换上下文
-    ctx.swsCtx = sws_getContext(
-        //输入视频参数
-        ctx.videoDecoderCtx->width,
-        ctx.videoDecoderCtx->height,
-        ctx.videoDecoderCtx->pix_fmt,
-
-        //输出视频参数
-        ctx.videoEncoderCtx->width,
-        ctx.videoEncoderCtx->height,
-        ctx.videoEncoderCtx->pix_fmt,
-
-        //使用双线性插值算法
-        SWS_BILINEAR,
-
-        nullptr,
-        nullptr,
-        nullptr
-    );
-    if (ctx.swsCtx == nullptr)
-    {
-        std::cerr << "视频转换上下文创建失败" << std::endl;
-        return false;
-    }
-
-    std::cout << "视频转换上下文创建成功" << std::endl;
-    // 输出视频转换前的分辨率
-    std::cout << "转换前视频分辨率："
-        << ctx.videoDecoderCtx->width << "x"
-        << ctx.videoDecoderCtx->height << std::endl;
-
-    // 输出视频转换后的分辨率
-    std::cout << "转换后视频分辨率："
-        << ctx.videoEncoderCtx->width << "x"
-        << ctx.videoEncoderCtx->height << std::endl;
-
-    return true;
-}
 
 
 //初始化音频重采样上下文
@@ -1243,7 +1261,7 @@ bool initAudioFifo(TranscodeContext& ctx) {
     ctx.audioFifo = av_audio_fifo_alloc(
         ctx.audioEncoderCtx->sample_fmt,
         ctx.audioEncoderCtx->ch_layout.nb_channels,
-        ctx.audioEncoderCtx->frame_size
+        ctx.audioFrameSize
     );
     if (ctx.audioFifo == nullptr)
     {
@@ -1416,7 +1434,7 @@ bool initBuffers(TranscodeContext& ctx) {
     // 设置音频编码输入帧参数
     ctx.audioFrame->format = ctx.audioEncoderCtx->sample_fmt;
     ctx.audioFrame->sample_rate = ctx.audioEncoderCtx->sample_rate;
-    ctx.audioFrame->nb_samples = ctx.audioEncoderCtx->frame_size;
+    ctx.audioFrame->nb_samples = ctx.audioFrameSize;
 
     // 复制音频声道布局
     int ret = av_channel_layout_copy(
@@ -1500,56 +1518,36 @@ bool writeEncodedPackets(
 }
 
 //处理解码后的视频帧
-bool processVideoFrame(TranscodeContext& ctx) {
-    //确保视频编码输入缓冲区可以写入
-    int ret = av_frame_make_writable(ctx.videoFrame);
+bool encodeVideoFrame(TranscodeContext& ctx) {
+    // 获取滤镜输出端的时间基
+    AVRational filterTimeBase =
+        av_buffersink_get_time_base(ctx.bufferSinkCtx);
 
-    if (ret < 0)
+    // 检查滤镜输出帧的时间戳
+    if (ctx.videoFrame->pts == AV_NOPTS_VALUE)
     {
-        std::cerr << "视频帧缓冲区不可写" << std::endl;
+        std::cerr << "滤镜输出视频帧缺少有效时间戳" << std::endl;
         return false;
     }
 
-    //将解码后的视频帧转换为目标参数
-    ret = sws_scale(
-        ctx.swsCtx,
-        ctx.decodedFrame->data,
-        ctx.decodedFrame->linesize,
-        0,
-        ctx.decodedFrame->height,
-        ctx.videoFrame->data,
-        ctx.videoFrame->linesize
-    );
-    if (ret != ctx.videoFrame->height)
-    {
-        std::cerr << "视频图像转换失败" << std::endl;
-        return false;
-    }
-    //获取输入视频帧
-    AVStream* inputStream =
-        ctx.inputFmtCtx->streams[ctx.videoStreamIndex];
-
-    //获取解码后的视频显示时间戳
-    int64_t pts = ctx.decodedFrame->best_effort_timestamp;
-    if (pts == AV_NOPTS_VALUE)
-    {
-        std::cerr << "解码视频帧缺少有效时间戳" << std::endl;
-        return false;
-    }
-    //将输入视频流时间戳转换成视频编码器时间戳
+    // 将滤镜输出帧的PTS转换为编码器时间基
     ctx.videoFrame->pts = av_rescale_q(
-        pts,
-        inputStream->time_base,
+        ctx.videoFrame->pts,
+        filterTimeBase,
         ctx.videoEncoderCtx->time_base
     );
-    // 设置视频帧持续时间
+
+    // 转换视频帧持续时间
     ctx.videoFrame->duration = av_rescale_q(
-        ctx.decodedFrame->duration,
-        inputStream->time_base,
+        ctx.videoFrame->duration,
+        filterTimeBase,
         ctx.videoEncoderCtx->time_base
     );
+
+    // 设置视频帧的时间基
+    ctx.videoFrame->time_base = ctx.videoEncoderCtx->time_base;
     //将转换后的视频帧发送给视频编码器
-    ret = avcodec_send_frame(
+    int ret = avcodec_send_frame(
         ctx.videoEncoderCtx,
         ctx.videoFrame
     );
@@ -1564,6 +1562,80 @@ bool processVideoFrame(TranscodeContext& ctx) {
         return false;
     }
     return true;
+}
+
+//对视频进行滤镜处理并保存输出数据
+bool processVideoFrame(
+    TranscodeContext& ctx,
+    AVFrame* inputFrame
+) {
+    // 设置解码帧的显示时间戳
+    if (inputFrame != nullptr)
+    {
+        if (inputFrame->best_effort_timestamp != AV_NOPTS_VALUE)
+        {
+            inputFrame->pts = inputFrame->best_effort_timestamp;
+        }
+
+        if (inputFrame->pts == AV_NOPTS_VALUE)
+        {
+            std::cerr << "输入视频帧缺少有效时间戳" << std::endl;
+            return false;
+        }
+    }
+    //将视频发送给滤镜输入端
+    int ret = av_buffersrc_add_frame_flags(
+        ctx.bufferSrcCtx,
+        inputFrame,
+        inputFrame != nullptr ? AV_BUFFERSRC_FLAG_KEEP_REF : 0
+    );
+    if (ret < 0)
+    {
+        std::cerr << "向滤镜图发送视频帧失败，错误码："
+            << ret << std::endl;
+        return false;
+    }
+
+    //循环接收滤镜处理后的视频帧
+    while (true)
+    {
+        ret = av_buffersink_get_frame(
+            ctx.bufferSinkCtx,
+            ctx.videoFrame
+        );
+        // 暂时没有更多输出帧，需要继续输入数据
+        if (ret == AVERROR(EAGAIN))
+        {
+            return true;
+        }
+
+        // 滤镜图冲刷完成
+        if (ret == AVERROR_EOF)
+        {
+            return true;
+        }
+
+        // 处理滤镜输出错误
+        if (ret < 0)
+        {
+            std::cerr << "接收滤镜输出帧失败，错误码："
+                << ret << std::endl;
+            return false;
+        }
+
+        // 对滤镜输出帧进行编码和封装
+        bool success = encodeVideoFrame(ctx);
+
+        // 释放当前滤镜输出帧持有的数据引用
+        av_frame_unref(ctx.videoFrame);
+
+        if (!success)
+        {
+            std::cerr << "滤镜输出帧编码失败" << std::endl;
+            return false;
+        }
+    }
+
 }
 
 //处理输入视频数据包
@@ -1602,7 +1674,7 @@ bool processVideoPacket(TranscodeContext& ctx) {
         }
 
         //执行视频转换、编码和封装
-        bool success = processVideoFrame(ctx);
+        bool success = processVideoFrame(ctx, ctx.decodedFrame);
         //释放当前解码帧持有的数据引用
         av_frame_unref(ctx.decodedFrame);
 
@@ -1616,6 +1688,33 @@ bool processVideoPacket(TranscodeContext& ctx) {
 
 //处理解码后的音频帧：音频重采样和FIFO写入
 bool processAudioFrame(TranscodeContext& ctx) {
+    //根据第一个解码音频初始化音频PTS
+    if (!ctx.audioPtsInitialized) {
+        //获取输入音频流
+        AVStream* audioStream = ctx.inputFmtCtx->streams[ctx.audioStreamIndex];
+
+        //获取第一个音频帧的显示时间戳
+        int64_t pts = ctx.decodedFrame->best_effort_timestamp;
+
+        //尝试使用原始pts
+        if (pts == AV_NOPTS_VALUE) {
+            pts = ctx.decodedFrame->pts;
+        }
+        if (pts == AV_NOPTS_VALUE)
+        {
+            std::cerr << "首个音频帧缺少有效时间戳" << std::endl;
+            return false;
+        }
+        //将输入音频时间戳转换成编码器时间基
+        ctx.audioPts = av_rescale_q(
+            pts,
+            audioStream->time_base,
+            ctx.audioEncoderCtx->time_base
+        );
+        ctx.audioPtsInitialized = true;
+        std::cout << "音频编码起始PTS："
+            << ctx.audioPts << std::endl;
+    }
     //获取输入和输出采样率
     int inSampleRate = ctx.audioDecoderCtx->sample_rate;
     int outSampleRate = ctx.audioEncoderCtx->sample_rate;
@@ -1691,7 +1790,7 @@ bool processAudioFrame(TranscodeContext& ctx) {
 //从音频FIFO中读取完整的音频帧并进行编码
 bool encodeAudioFromFifo(TranscodeContext& ctx) {
     //获取音频编码器要求的帧大小
-    int frameSize = ctx.audioEncoderCtx->frame_size;
+    int frameSize = ctx.audioFrameSize;
 
     //当FIFO中存在完整的音频帧的时候，持续进行编码
     while (av_audio_fifo_size(ctx.audioFifo) >= frameSize) {
@@ -1891,7 +1990,7 @@ bool flushVideoPipeline(TranscodeContext& ctx) {
             return false;
         }
         //对剩余视频执行转换、编码和封装
-        bool success = processVideoFrame(ctx);
+        bool success = processVideoFrame(ctx, ctx.decodedFrame);
 
         //释放当前解码帧的数据引用
         av_frame_unref(ctx.decodedFrame);
@@ -1905,6 +2004,15 @@ bool flushVideoPipeline(TranscodeContext& ctx) {
         std::cout << "剩余视频帧处理成功" << std::endl;
     }
     std::cout << "视频解码器冲刷完成" << std::endl;
+    std::cout << "开始冲刷视频滤镜图：" << std::endl;
+
+    //发送空视频帧，取出滤镜图内部的视频帧
+    if (!processVideoFrame(ctx, nullptr)) {
+        std::cerr << "视频滤镜图冲刷失败:" << std::endl;
+        return false;
+    }
+
+    std::cout << "视频滤镜图冲刷成功：" << std::endl;
     std::cout << "开始冲刷视频编码器" << std::endl;
     //向视频编码器发送空视频帧
     ret = avcodec_send_frame(
@@ -2083,7 +2191,35 @@ bool flushAudioPipeline(TranscodeContext& ctx) {
             return false;
         }
         //这是最后一个音频帧的实际采样帧数量
-        ctx.audioFrame->nb_samples = readSamples;
+        //获取音频编码器的能力标志
+        int capabilities = ctx.audioEncoderCtx->codec->capabilities;
+        //判断编码器是否支持较短的末尾帧
+        bool supportsSmallFrame =
+            capabilities & (AV_CODEC_CAP_SMALL_LAST_FRAME |
+                AV_CODEC_CAP_VARIABLE_FRAME_SIZE);
+
+        //默认使用实际读取的采样量
+        int samplesToEncode = readSamples;
+        //对要求完整帧大小的编码器补充静音
+        if (!supportsSmallFrame) {
+            int paddingSamples = ctx.audioFrameSize - readSamples;
+            ret = av_samples_set_silence(
+                ctx.audioFrame->extended_data,
+                readSamples,
+                paddingSamples,
+                ctx.audioEncoderCtx->ch_layout.nb_channels,
+                ctx.audioEncoderCtx->sample_fmt
+            );
+            if (ret < 0)
+            {
+                std::cerr << "末尾音频帧静音填充失败" << std::endl;
+                return false;
+            }
+
+            samplesToEncode = ctx.audioFrameSize;
+        }
+        // 设置实际发送给编码器的采样数量
+        ctx.audioFrame->nb_samples = samplesToEncode;
 
         //设置音频帧时间戳
         ctx.audioFrame->pts = ctx.audioPts;
@@ -2099,7 +2235,7 @@ bool flushAudioPipeline(TranscodeContext& ctx) {
             return false;
         }
         //更新时间戳
-        ctx.audioPts += readSamples;
+        ctx.audioPts += ctx.audioFrame->nb_samples;
         // 接收编码数据包并写入 MP4
         if (!writeEncodedPackets(
             ctx,
@@ -2172,11 +2308,6 @@ void cleanup(TranscodeContext& ctx) {
     }
     //释放音频重采样上下文
     swr_free(&ctx.swrCtx);
-    //释放视频转换上下文
-    if (ctx.swsCtx != nullptr) {
-        sws_freeContext(ctx.swsCtx);
-        ctx.swsCtx = nullptr;
-    }
     // 释放音视频编码器上下文
     avcodec_free_context(&ctx.audioEncoderCtx);
     avcodec_free_context(&ctx.videoEncoderCtx);
@@ -2333,15 +2464,6 @@ int main(int argc, char* argv[])
     }
     // 初始化转码数据缓冲区
     if (!initBuffers(ctx))
-    {
-        cleanup(ctx);
-        return -1;
-    }
-    // 暂时释放资源，验证编码器初始化结果
-    cleanup(ctx);
-    return 0;
-    // 初始化视频转换器
-    if (!initVideoScaler(ctx))
     {
         cleanup(ctx);
         return -1;
